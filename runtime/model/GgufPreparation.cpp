@@ -549,6 +549,7 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
           break;
         }
         case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
+        case gguf::Conversion::DequantizeToBfloat16:
         case gguf::Conversion::TransposeToFloat32:  // one task of its own (above)
         case gguf::Conversion::None: break;
         }
@@ -721,21 +722,23 @@ uint64_t decodedRun(const gguf::Copy &copy) {
   return run;
 }
 
-// A DequantizeToFloat32 copy's chunks: runs of its rows as stored staged,
-// each gathered on the GPU (kernels/shared/embedding.metal,
-// gguf_embed_f32_<format>) into the F32 values of its format's decode, the
+// A decoding copy's chunks: runs of its rows as stored staged, each gathered
+// on the GPU (kernels/shared/embedding.metal, gguf_embed_f32_<format> or
+// gguf_embed_<format>) into the F32 or bf16 values of its format's decode, the
 // run's rows by their ids in `ids` (0, 1, ...).
 void addDecodedChunks(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Copy &copy,
                       const metal::MetalBuffer &ids, std::vector<GpuChunk> &chunks) {
   const gguf::TensorRows &rows = copy.source;
   const uint64_t columns = gguf::decodedColumns(rows), run = decodedRun(copy);
   const QuantFormat &format = kQuantFormats[gguf_format_of(rows.type)];
+  const bool float32 = copy.conversion == gguf::Conversion::DequantizeToFloat32;
+  const uint64_t valueBytes = float32 ? sizeof(float) : sizeof(uint16_t);
   for (uint64_t first = 0; first < rows.rows; first += run) {
     const uint64_t count = std::min(run, rows.rows - first);
     const GgufEmbedParams params{static_cast<uint32_t>(count), static_cast<uint32_t>(count),
                                  static_cast<uint32_t>(columns)};
-    const metal::MetalBuffer output = backend.view(image, copy.destination + first * columns * sizeof(float),
-                                                   count * columns * sizeof(float));
+    const metal::MetalBuffer output = backend.view(image, copy.destination + first * columns * valueBytes,
+                                                   count * columns * valueBytes);
     // A task for each run of rows within kChunkReadBytes.
     const auto stage = [&rows, first, count](uint8_t *host) {
       const uint64_t batch = std::max<uint64_t>(1, kChunkReadBytes / rows.rowBytes);
@@ -744,7 +747,7 @@ void addDecodedChunks(metal::MetalBackend &backend, const metal::MetalBuffer &im
         readRows(rows, first + row, std::min(batch, count - row), 0, rows.rowBytes, host + row * rows.rowBytes);
       });
     };
-    chunks.push_back({stage, std::string("gguf_embed_f32_") + format.name, 1, {{0, ids}, {2, output}}, 3,
+    chunks.push_back({stage, std::string(float32 ? "gguf_embed_f32_" : "gguf_embed_") + format.name, 1, {{0, ids}, {2, output}}, 3,
                       paramBytes(params), count * columns});
   }
 }
@@ -881,7 +884,7 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
-    const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32;
+    const bool decodes = gguf::decodes(copy.conversion);
     if (!copy.source.rows || !copy.source.rowBytes || !validWindow(copy.source) ||
         (copy.source.windows != 1 && copy.conversion != gguf::Conversion::TransposeToFloat32) ||
         (copy.conversion != gguf::Conversion::None && !decodes && copy.source.rowBytes % 4))
@@ -908,7 +911,7 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   // quantization operation.
   std::vector<std::function<void()>> tasks;
   for (const gguf::Copy &copy : plan.copies)
-    if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
+    if (!gguf::decodes(copy.conversion)) addCopyTasks(destination.data(), copy, tasks);
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
   if (plan.repacks.empty() && decoded.empty()) return;
   metal::MetalBuffer rowIds;

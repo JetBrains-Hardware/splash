@@ -63,8 +63,9 @@ class ModelFamily:
     # Inkling2Loop.hpp).
     name: str
     # The repository of the DFlash2 draft released for the family, as its
-    # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
+    # release publishes it (config.json and BF16 safetensors; --draft-model
+    # also takes an MLX conversion of it). Installations follow its default
+    # branch as they follow the target's.
     draft_repo: str
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).

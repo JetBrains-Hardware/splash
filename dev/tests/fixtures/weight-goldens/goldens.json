@@ -47,5 +47,10 @@
     "draft/layer-1.bin": "251c109c5eb6171450d65f640f7bb64a8a2302dcd505eaba446101528341896f",
     "draft/model.bin": "f7668ca67754d696e89ee19793e726a5abf8db7b8e9d2ee68f9f03bb504da729"
   },
+  "draft_images_mlx": {
+    "draft/layer-0.bin": "8637be24bbcd5a226af083bc03c2f1079e689438bf136e43fb0f91d46b9cb1fd",
+    "draft/layer-1.bin": "251c109c5eb6171450d65f640f7bb64a8a2302dcd505eaba446101528341896f",
+    "draft/model.bin": "030ff56528f2bc37334383c4b814809606f5993d8e6f6d03016370c331e8fe95"
+  },
   "vision_image": "f1a165335c42384479f73d83e69146cfa46d4964d66ed13c663b158fed08cdd5"
 }
