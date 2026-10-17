@@ -6,8 +6,9 @@ completion_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
 root=$(CDPATH= cd -P "$completion_dir/../.." && pwd -P)
 # The data directory as install/paths.py reads SPLASH_DATA_DIR: ~ and ~USER
 # expanded, USER's home as the user database names it, and only an absolute
-# path; paths.py refuses the rest, under which nothing is installed.
-data_dir=${SPLASH_DATA_DIR-}
+# path; paths.py refuses the rest, under which nothing is installed. Junie's
+# SPLASH_DATA takes priority and also accepts paths relative to this process.
+data_dir=${SPLASH_DATA:-${SPLASH_DATA_DIR-}}
 case $data_dir in
     '~'*)
         user=${data_dir%%/*}
@@ -27,7 +28,11 @@ esac
 if [ -n "$data_dir" ]; then
     case $data_dir in
         /*) models_dir="$data_dir/models" ;;
-        *) models_dir= ;;
+        *) if [ -n "${SPLASH_DATA:-}" ]; then
+               models_dir="$data_dir/models"
+           else
+               models_dir=
+           fi ;;
     esac
 elif [ -f "$root/release.json" ]; then
     models_dir="$HOME/Library/Application Support/Splash/models"

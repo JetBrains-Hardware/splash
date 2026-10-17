@@ -154,6 +154,26 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
         return None
 
 
+def data_environment(layout, custom):
+    """The environment of every process serving from layout. With custom, a
+    data directory the user chose, SPLASH_DATA names it, which the server
+    and the engine read for the thinking key, crash traces, the persistent
+    cache and the Neural Engine's calibration; TMPDIR is its tmp/, where the
+    SSD cache's unlinked files go; and the Hub cache defaults under it
+    (HF_HUB_CACHE, when neither it nor HF_HOME is set): nothing is written
+    outside it then but the program's locks (paths.RUNTIME). The default
+    layout adds nothing."""
+    if not custom:
+        return {}
+    environment = {
+        paths.DATA_VARIABLE: str(layout.data),
+        "TMPDIR": str(layout.temporary),
+    }
+    if not (os.environ.get("HF_HUB_CACHE") or os.environ.get("HF_HOME")):
+        environment["HF_HUB_CACHE"] = str(layout.hub_cache)
+    return environment
+
+
 def _ensure_runtime():
     if not paths.PACKAGED:
         # Serialize builds across ports; make keeps the lock if the launcher exits.
@@ -181,9 +201,7 @@ def _ensure_runtime():
 
 def _ensure_installed(selection):
     _ensure_runtime()
-    command = [
-        str(paths.PYTHON),
-        str(ROOT / "install/models.py"),
+    command = paths.program("install-models", str(ROOT / "install/models.py")) + [
         "--models",
         str(selection.models_root),
         "--model",
@@ -230,13 +248,9 @@ def _prepare_local_model(args):
     # need not have. The helper prints only the public interface's result,
     # or its refusal as a serve record failure; progress goes to the
     # terminal on stderr.
-    command = [
-        str(paths.PYTHON),
-        "-P",
-        "-m",
-        "install.local",
+    command = paths.program("install-local", "-P", "-m", "install.local") + [
         "--models",
-        str(paths.MODELS),
+        str(paths.layout(args.data_dir).models),
     ]
     for flag, value in (("--draft-model", args.draft_model), ("--mmproj", args.mmproj)):
         if value is not None:
@@ -382,7 +396,7 @@ def _prepare_start(args):
     if args.model_dir is not None:
         return _prepare_local_model(args)
     selection = model_artifacts.Selection.of(
-        paths.MODELS,
+        paths.layout(args.data_dir).models,
         args.model,
         revision=args.revision,
         language_only=args.language_only,
@@ -400,12 +414,7 @@ def _server(args, model_dir, record):
     # sys.path, and PYTHONPATH names the root. The server holds the assembly
     # the selection link names when it starts, and serves from it until it
     # exits, however an installation advances the link meanwhile.
-    command = [
-        str(paths.PYTHON),
-        "-u",
-        "-P",
-        "-m",
-        "server.server",
+    command = paths.program("server", "-u", "-P", "-m", "server.server") + [
         str(model_dir),
         "--model",
         args.model,
@@ -468,6 +477,12 @@ def serve(args):
         # inside a signed app gains no bytecode beside what it ships, which
         # would break its signature.
         os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    layout = paths.layout(args.data_dir)
+    # The installer and the server read them too.
+    environment = data_environment(layout, args.data_dir is not None)
+    if environment:
+        layout.temporary.mkdir(parents=True, exist_ok=True)
+    os.environ.update(environment)
     if paths.PACKAGED:
         # The bundled Python, unlike a checkout's .venv, reads the user's
         # site-packages ahead of its own, where a package of another version
@@ -750,6 +765,15 @@ def parse_args(argv=None):
         "--language-only",
         action="store_true",
         help="skip vision preparation and loading; image and PDF input is refused",
+    )
+    model.add_argument(
+        "--data-dir",
+        metavar="DIR",
+        default=os.environ.get(paths.DATA_VARIABLE) or None,
+        help="directory for the data Splash writes: installed models, and unless "
+        "set otherwise Hub downloads, temporary and cache files, the thinking key "
+        f"and crash traces (default: {paths.DATA_VARIABLE} or Splash's own data "
+        "directory)",
     )
     model.add_argument(
         "--offline",

@@ -43,7 +43,15 @@ def _read_key(path):
 
 
 def load_thinking_key(path=None):
-    path = paths.DATA / "thinking.key" if path is None else Path(path)
+    if path is None:
+        # SPLASH_DATA gathers everything Splash writes (install/paths.py).
+        data = os.environ.get("SPLASH_DATA")
+        path = (
+            Path(data).expanduser() / "thinking.key"
+            if data
+            else paths.DATA / "thinking.key"
+        )
+    path = Path(path)
     try:
         try:
             return _read_key(path)

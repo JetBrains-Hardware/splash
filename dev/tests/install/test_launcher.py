@@ -669,6 +669,7 @@ class LauncherTests(unittest.TestCase):
             "--help",
             "--model",
             "--model-dir",
+            "--data-dir",
             "--offline",
             "--revision",
             "--draft-model",

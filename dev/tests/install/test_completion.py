@@ -81,6 +81,7 @@ class CompletionTests(unittest.TestCase):
         self.env.pop("BASH_ENV", None)
         self.env.pop("ENV", None)
         self.env.pop("SPLASH_DATA_DIR", None)
+        self.env.pop("SPLASH_DATA", None)
         self.addCleanup(self.assert_no_runtime)
 
     def assert_no_runtime(self):
@@ -313,6 +314,28 @@ class CompletionTests(unittest.TestCase):
             self.paths_data_directory("~/data", working), self.home / "data"
         )
         self.assertIsNone(self.paths_data_directory("~0/data", working))
+
+    def test_junie_data_directory_takes_priority_for_completion(self):
+        working = self.root / "working"
+        working.mkdir()
+        data = working / "data"
+        for root, name in (
+            (data, "junie-only"),
+            (self.root / "upstream", "upstream-only"),
+        ):
+            model = root / "models/community" / name
+            model.mkdir(parents=True)
+            (model / "model.json").write_text("{}")
+        self.env["SPLASH_DATA_DIR"] = str(self.root / "upstream")
+        for release in (False, True):
+            _, directory = self.layout(f"junie-data-{release}", release=release)
+            for value in (str(data), "data"):
+                with self.subTest(release=release, value=value):
+                    self.env["SPLASH_DATA"] = value
+                    self.assertEqual(
+                        self.run_helper(directory, "community/", cwd=working),
+                        ["community/junie-only"],
+                    )
 
     def test_actual_bash_completion(self):
         _, directory = self.layout()
