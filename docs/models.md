@@ -725,10 +725,17 @@ without it takes its target's, and one that names another is refused. Native
 loading validates the configuration against the target again and loads the draft
 like a target ([Weight loading](internals.md#weight-loading)): `DraftCheckpointLoader`
 (`DraftCheckpoint.cpp`) plans the draft's `MDGG0001` images, one per layer and
-one for the rest, and `GgufPreparation` quantizes each projection into af4g64
-planes, 4 bits in groups of 64 as MLX's affine quantization rounds them, and
-copies every other tensor as stored. The draft runs on the block kernels its
-target's projections run on.
+one for the rest, and `GgufPreparation` quantizes each BF16 projection into
+af4g64 planes, 4 bits in groups of 64 as MLX's affine quantization rounds them,
+retiles an MLX-quantized projection (an `mlx_lm.convert -q` conversion of the
+checkpoint, which `--draft-model` also takes) into the planes of its format
+without requantization, decodes an MLX-quantized selector codebook into the
+bf16 the draft kernels read (`scale * code + bias`, rounded once to F32 and then
+to bf16, as the token gather decodes it), and copies every other tensor as
+stored. A 4-bit conversion in groups of 64 prepares the layer images of the
+BF16 checkpoint byte for byte, since MLX's quantization is the one the
+preparation applies; its `model.bin` differs in the codebooks' rounding. The
+draft runs on the block kernels its target's projections run on.
 
 The draft's logits are its target's vocabulary head's, which a cycle runs twice,
 for the draft's proposals and for the target's verify; the draft's pass reads

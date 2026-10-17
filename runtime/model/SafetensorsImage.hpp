@@ -23,7 +23,9 @@
 #include "model/QwenHybridLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -140,5 +142,17 @@ using SectionSources = std::function<std::vector<SectionSource>(const gguf::Sect
 planTargetImages(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, uint32_t layerImages,
                  gguf::PlanOptions options, const std::function<std::vector<gguf::Section>(uint32_t)> &layer,
                  const std::vector<gguf::Section> &head, const SectionSources &sources);
+
+// The native rows of a module MLX quantized, [experts,] rows of `columns`, in
+// the format MLX infers from its codes [experts, rows, columns * bits / 32]
+// (U32) and scales [experts, rows, columns / group size]: bf16 with bf16
+// biases (affine), uint8 E8M0 exponents (mxfp4, 4 bits in groups of 32, or
+// mxfp8, 8 bits in groups of 32) or uint8 E4M3 scales (nvfp4, 4 bits in groups
+// of 16, with its global scale when the conversion keeps one). None when the
+// checkpoint holds the module's weight unquantized; a module without a weight
+// is a missing source tensor.
+[[nodiscard]] std::optional<gguf::TensorRows> mlxQuantizedRows(const SafetensorsCheckpoint &checkpoint,
+                                                               const std::string &module, uint64_t rows,
+                                                               uint64_t columns, uint64_t experts = 1);
 
 } // namespace splash::model::safetensors

@@ -926,10 +926,11 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
   case Conversion::WidenToFloat32: case Conversion::CenteredNorm: return sourceBytes * 2;
   case Conversion::TransposeToFloat32: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::Decay: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
-  case Conversion::DequantizeToFloat32: {
+  case Conversion::DequantizeToFloat32: case Conversion::DequantizeToBfloat16: {
     const uint64_t columns = decodedColumns(source);
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);
-    return sourceBytes / source.rowBytes * columns * sizeof(float);
+    return sourceBytes / source.rowBytes * columns *
+           (conversion == Conversion::DequantizeToFloat32 ? sizeof(float) : sizeof(uint16_t));
   }
   case Conversion::None: break;
   }

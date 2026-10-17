@@ -43,6 +43,24 @@ std::string modelPrefix(ModuleNames names) {
 }
 std::string headName(ModuleNames names) { return names == ModuleNames::Mlx ? "language_model.lm_head" : "lm_head"; }
 
+// A tensor of the dtypes and shape a module reads.
+const SourceTensor &requireTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name,
+                                  std::initializer_list<std::string_view> dtypes, const std::vector<uint64_t> &shape) {
+  const SourceTensor &tensor = checkpoint.require(name);
+  if (std::find(dtypes.begin(), dtypes.end(), tensor.dtype) == dtypes.end() || tensor.shape != shape)
+    throw WeightStoreError("source tensor type or shape does not match: " + name);
+  return tensor;
+}
+
+// Native rows hold whole native blocks of the module's format; only fp8's,
+// of 256 elements, and NVFP4's (whose rows of 64 take NVFP4_64's) are wider
+// than its groups.
+void requireWholeBlocks(const std::string &module, uint32_t format, uint64_t columns) {
+  if (columns % kQuantFormats[format].block_elements)
+    throw WeightStoreError(module + "'s rows are not whole " + kQuantFormats[format].name + " blocks of " +
+                           std::to_string(kQuantFormats[format].block_elements) + " elements");
+}
+
 // Plans one image from the checkpoint's tensors, which must have the dtypes
 // and shapes its target reads.
 class Builder {
@@ -548,48 +566,7 @@ private:
                                       uint64_t experts = 1) const {
     if (experts == 1 && checkpoint_.find(module + ".weight_scale")) return floatQuantized(module, rows, columns);
     if (experts > 1 && checkpoint_.find(module + "_weight")) return releaseExperts(module, rows, columns, experts);
-    const SourceTensor &codes = checkpoint_.require(module + ".weight");
-    const SourceTensor *scales = checkpoint_.find(module + ".scales");
-    if (!scales) return std::nullopt;
-    std::vector<uint64_t> leading{rows};
-    if (experts > 1) leading.insert(leading.begin(), experts);
-    const auto shaped = [&](const SourceTensor &tensor) {
-      return tensor.shape.size() == leading.size() + 1 &&
-             std::equal(leading.begin(), leading.end(), tensor.shape.begin()) && tensor.shape.back();
-    };
-    if (codes.dtype != "U32" || !shaped(codes) || !shaped(*scales) || columns % scales->shape.back() ||
-        codes.shape.back() * 32 % columns)
-      throw WeightStoreError("source tensor type or shape does not match: " + module);
-    const uint64_t group = columns / scales->shape.back(), bits = codes.shape.back() * 32 / columns;
-    // The mode MLX infers from the scales: bf16 affine's, uint8 nvfp4's in
-    // groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
-    const bool affine = scales->dtype == "BF16";
-    const std::string_view mode = affine                  ? "affine"
-                                  : scales->dtype != "U8" ? ""
-                                  : group == 16           ? "nvfp4"
-                                  : bits == 8             ? "mxfp8"
-                                                          : "mxfp4";
-    uint32_t format = mlxFormat(mode, uint32_t(bits), uint32_t(group));
-    if (format == GGUF_FMT_NVFP4) format = nvfp4Form(columns);
-    const SourceTensor *biases = affine ? &require(module + ".biases", {"BF16"}, scales->shape) : nullptr;
-    if (format == GGUF_FMT_COUNT)
-      throw WeightStoreError(module + " is " + std::to_string(bits) + "-bit in groups of " + std::to_string(group) +
-                             " with " + scales->dtype + " scales; MLX weights load as " +
-                             std::string(kMlxAffineFormats) + " with bf16 scales, or as " +
-                             std::string(kMlxFloatFormats));
-    requireWholeBlocks(module, format, columns);
-    TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
-                      ggufRowBytes(kQuantFormats[format], columns), {}, codes.file, {&codes, scales, biases}};
-    // A projection's nvfp4 global scale, which converters that keep NVIDIA's
-    // codes write: MLX's global_scale (over 6 * 448) or ModelOpt's
-    // weight_scale_2, its native rows' g (experts take theirs as their expert
-    // scales, expertScaleValues).
-    const bool global = checkpoint_.find(module + ".global_scale") != nullptr;
-    if (mode == "nvfp4" && experts == 1 && (global || checkpoint_.find(module + ".weight_scale_2"))) {
-      const SourceTensor &g = scalar(module + (global ? ".global_scale" : ".weight_scale_2"), {"F32"});
-      result.scale = {g.file, g.offset, g.bytes, rows, false, false, global ? kMlxNvfp4ScaleRange : 1.0F};
-    }
-    return result;
+    return mlxQuantizedRows(checkpoint_, module, rows, columns, experts);
   }
 
   // A module's native rows as Inkling 2's release stores its routed experts
@@ -653,15 +630,6 @@ private:
   const SourceTensor &scalar(const std::string &name, std::initializer_list<std::string_view> dtypes) const {
     return require(name, dtypes,
                    checkpoint_.require(name).shape.empty() ? std::vector<uint64_t>{} : std::vector<uint64_t>{1});
-  }
-
-  // Native rows hold whole native blocks of the module's format; only fp8's,
-  // of 256 elements, and NVFP4's (whose rows of 64 take NVFP4_64's) are wider
-  // than its groups.
-  static void requireWholeBlocks(const std::string &module, uint32_t format, uint64_t columns) {
-    if (columns % kQuantFormats[format].block_elements)
-      throw WeightStoreError(module + "'s rows are not whole " + kQuantFormats[format].name + " blocks of " +
-                             std::to_string(kQuantFormats[format].block_elements) + " elements");
   }
 
   // The F32 values of a [rows, columns] module at `destination`: its
@@ -914,6 +882,53 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
   embedding.embedding(table.front().name);
   images.push_back(embedding.finish());
   return images;
+}
+
+std::optional<TensorRows> mlxQuantizedRows(const SafetensorsCheckpoint &checkpoint, const std::string &module,
+                                           uint64_t rows, uint64_t columns, uint64_t experts) {
+  const SourceTensor &codes = checkpoint.require(module + ".weight");
+const SourceTensor *scales = checkpoint.find(module + ".scales");
+if (!scales) return std::nullopt;
+std::vector<uint64_t> leading{rows};
+if (experts > 1) leading.insert(leading.begin(), experts);
+const auto shaped = [&](const SourceTensor &tensor) {
+  return tensor.shape.size() == leading.size() + 1 &&
+         std::equal(leading.begin(), leading.end(), tensor.shape.begin()) && tensor.shape.back();
+};
+if (codes.dtype != "U32" || !shaped(codes) || !shaped(*scales) || columns % scales->shape.back() ||
+    codes.shape.back() * 32 % columns)
+  throw WeightStoreError("source tensor type or shape does not match: " + module);
+const uint64_t group = columns / scales->shape.back(), bits = codes.shape.back() * 32 / columns;
+// The mode MLX infers from the scales: bf16 affine's, uint8 nvfp4's in
+// groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
+const bool affine = scales->dtype == "BF16";
+const std::string_view mode = affine                  ? "affine"
+                              : scales->dtype != "U8" ? ""
+                              : group == 16           ? "nvfp4"
+                              : bits == 8             ? "mxfp8"
+                                                      : "mxfp4";
+uint32_t format = mlxFormat(mode, uint32_t(bits), uint32_t(group));
+if (format == GGUF_FMT_NVFP4) format = nvfp4Form(columns);
+const SourceTensor *biases = affine ? &requireTensor(checkpoint, module + ".biases", {"BF16"}, scales->shape) : nullptr;
+if (format == GGUF_FMT_COUNT)
+  throw WeightStoreError(module + " is " + std::to_string(bits) + "-bit in groups of " + std::to_string(group) +
+                         " with " + scales->dtype + " scales; MLX weights load as " +
+                         std::string(kMlxAffineFormats) + " with bf16 scales, or as " +
+                         std::string(kMlxFloatFormats));
+requireWholeBlocks(module, format, columns);
+TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
+                  ggufRowBytes(kQuantFormats[format], columns), {}, codes.file, {&codes, scales, biases}};
+// A projection's nvfp4 global scale, which converters that keep NVIDIA's
+// codes write: MLX's global_scale (over 6 * 448) or ModelOpt's
+// weight_scale_2, its native rows' g (experts take theirs as their expert
+// scales, expertScaleValues).
+const bool global = checkpoint.find(module + ".global_scale") != nullptr;
+if (mode == "nvfp4" && experts == 1 && (global || checkpoint.find(module + ".weight_scale_2"))) {
+  const std::string name = module + (global ? ".global_scale" : ".weight_scale_2");
+  const SourceTensor &g = requireTensor(checkpoint, name, {"F32"}, checkpoint.require(name).shape.empty() ? std::vector<uint64_t>{} : std::vector<uint64_t>{1});
+  result.scale = {g.file, g.offset, g.bytes, rows, false, false, global ? kMlxNvfp4ScaleRange : 1.0F};
+}
+return result;
 }
 
 uint32_t mlxFormat(std::string_view mode, uint32_t bits, uint32_t group) noexcept {
