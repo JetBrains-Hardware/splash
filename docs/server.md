@@ -163,6 +163,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory in its place. See [drafts](models.md#drafts). |
+| `--data-dir` | `SPLASH_DATA` or Splash's data directory | Keep everything Splash writes under one directory ([data directory](#data-directory)). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. See [revisions](#revisions). |
 | `--port` | `SPLASH_PORT` or `8000` | HTTP port. |
@@ -1196,6 +1197,21 @@ also when a new draft has Splash assemble it again.
 | `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache)'s files, on by default, without `--persistent-cache`, or when another process holds the persistent cache's directory or it cannot be used: one of KV pages and one of states, together at most about the SSD cache's limit: under `auto` a quarter of the volume's free space beyond its floor, up to 32 GiB, or the size `--max-cache-disk` sets while the volume keeps its floor. Each is unlinked as it is created, so no directory lists it and macOS's storage settings count it as System Data, and its space returns when the engine exits, even after a crash. `--cache-dir` does not move them; they follow `TMPDIR`. |
 | `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces), with `SPLASH_CRASH_TRACE=1` only. |
 | Pi's `models.json` (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and the Hermes profile (`~/.hermes/profiles/splash`, or `splash-<port>`) | The settings `splash pi` and `splash hermes` write ([agent launchers](#agent-launchers)). Every agent keeps its sessions in its own home; `splash claude`, `codex` and `opencode` pass their settings at launch and write none. |
+
+### Data directory
+
+`splash serve --data-dir DIR`, or `SPLASH_DATA=DIR`, puts the data Splash writes under
+one directory: `DIR/models` (the installed models' links and metadata),
+`DIR/huggingface` (Hub downloads, unless `HF_HUB_CACHE` or `HF_HOME` is set),
+`DIR/tmp` (`TMPDIR` of the installer, the server and the engine, so the [SSD
+cache](#ssd-cache)'s unlinked files too), `DIR/prefix-cache` (the [persistent
+cache](#persistent-cache), unless `--cache-dir` names another), `DIR/ane` (the
+Neural Engine split's remembered calibrations), `DIR/thinking.key` and
+`DIR/logs/crash` (with `SPLASH_CRASH_TRACE=1`). The launcher exports `SPLASH_DATA`,
+`TMPDIR` and, unless set otherwise, `HF_HUB_CACHE` to the installer and the server.
+The program's own locks stay where they are without it: `serve.lock`, which an
+upgrade takes to replace the program every data directory runs, and
+`serve-<port>.lock`, since a port is the machine's.
 
 ## API model aliases
 
