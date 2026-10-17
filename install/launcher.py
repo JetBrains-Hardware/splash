@@ -200,9 +200,7 @@ def _ensure_runtime():
 
 def _ensure_installed(selection):
     _ensure_runtime()
-    command = [
-        str(paths.PYTHON),
-        str(ROOT / "install/models.py"),
+    command = paths.program("install-models", str(ROOT / "install/models.py")) + [
         "--models",
         str(selection.models_root),
         "--model",
@@ -248,11 +246,7 @@ def _prepare_local_model(args):
     # need not have. The helper prints only the public interface's result,
     # or its refusal as a serve record failure; progress goes to the
     # terminal on stderr.
-    command = [
-        str(paths.PYTHON),
-        "-P",
-        "-m",
-        "install.local",
+    command = paths.program("install-local", "-P", "-m", "install.local") + [
         "--models",
         str(paths.layout(args.data_dir).models),
     ]
@@ -417,12 +411,7 @@ def _server(args, model_dir, record):
     # sys.path, and PYTHONPATH names the root. The server holds the assembly
     # the selection link names when it starts, and serves from it until it
     # exits, however an installation advances the link meanwhile.
-    command = [
-        str(paths.PYTHON),
-        "-u",
-        "-P",
-        "-m",
-        "server.server",
+    command = paths.program("server", "-u", "-P", "-m", "server.server") + [
         str(model_dir),
         "--model",
         args.model,

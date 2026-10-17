@@ -215,7 +215,7 @@ def _start(arguments, source, output):
     server's, such as SPLASH_API_KEY, reaches a process parsing untrusted
     PDFs; with -B it writes no bytecode, which the profile would refuse."""
     return subprocess.Popen(
-        [*_sandbox(), sys.executable, "-B", *arguments],
+        [*_sandbox(), sys.executable, *([] if getattr(sys, "frozen", False) else ["-B"]), *arguments],
         stdin=source,
         stdout=output,
         stderr=subprocess.DEVNULL,
@@ -235,10 +235,16 @@ def render(payload, limits, remaining):
         source.write(payload)
         source.seek(0)
         try:
+            # A frozen server has no interpreter to run this module with; its
+            # entry point starts the worker by name instead
+            # (dev/tools/frozen_server.py).
+            worker = (
+                ["document-worker"]
+                if getattr(sys, "frozen", False)
+                else ["-m", "server.document_worker"]
+            )
             process = _start(
-                ["-m", "server.document_worker", json.dumps(limits), str(duration)],
-                source,
-                output,
+                [*worker, json.dumps(limits), str(duration)], source, output
             )
         except OSError:
             raise APIError(
