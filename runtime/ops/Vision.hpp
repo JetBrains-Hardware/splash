@@ -69,7 +69,8 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
   return layout;
 }
 
-// A block's weights, every one bf16. Inkling's tower scales its attention's
+// A block's weights, bf16, or an Inkling projector's projections Q8_0
+// (DenseWeights::quantized). Inkling's tower scales its attention's
 // and MLP's outputs per channel before each residual add (LayerScale, its
 // output projections' DenseWeights::scale); Qwen's has no scales.
 struct VisionBlock final {
@@ -81,7 +82,8 @@ struct VisionBlock final {
   DenseWeights downProjection;
 };
 
-// A tower's weights, every one bf16. Qwen's merger norms the blocks' output
+// A tower's weights, bf16 but for an Inkling projector's Q8_0 projections.
+// Qwen's merger norms the blocks' output
 // (mergerNorm). Inkling's prepends a class token, its embedding and its
 // position as two rows (classToken), and norms the embeddings before the
 // blocks (inputNorm); its merger projections have zero biases, as its patch
@@ -153,6 +155,10 @@ public:
   // hold every weight of it.
   [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,
                                                           uint32_t maximumPatches);
+  // Creates the pipelines an image of any size encodes with, encoding none,
+  // on an encoder of the fewest patches (MetalBackend::preparePipelines);
+  // none for a tower its kernels do not take.
+  static void preparePipelines(metal::MetalBackend &backend, const VisionWeights &model);
 
   // Its scratch arena as Metal allocates it (MetalBuffer::allocatedBytes).
   [[nodiscard]] virtual uint64_t arenaBytes() const noexcept = 0;

@@ -13,6 +13,12 @@
 namespace splash::model {
 namespace {
 
+// Whether a tensor's dtype is a quantization's storage: integers, which hold
+// codes (MLX's 4-bit ones eight to a U32), or 8-bit floats (F8_E4M3).
+bool quantizedStorage(const std::string &dtype) {
+  return dtype.starts_with('U') || dtype.starts_with('I') || dtype.starts_with("F8");
+}
+
 // Plans one image from the checkpoint's tensors, which must have the shapes
 // the draft reads: BF16 as a DFlash2 release stores them, or each projection
 // and selector codebook quantized as an MLX conversion (mlx_lm.convert -q)
@@ -70,10 +76,17 @@ public:
   [[nodiscard]] gguf::Image finish() { return image_.finish(); }
 
 private:
+  // Tensors copied as stored and unquantized projections must be BF16.
+  // MLX projections with codes, scales and biases take mlxQuantizedRows
+  // instead; codes without those companion tensors are refused here.
+  // A norm stored as F32 is only not BF16.
   const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape) const {
     const SourceTensor &tensor = checkpoint_.require(name);
-    if (tensor.dtype != "BF16" || tensor.shape != shape)
-      throw WeightStoreError("source tensor type or shape does not match: " + name);
+    if (tensor.dtype != "BF16")
+      throw WeightStoreError("a DFlash2 draft loads from its release's BF16 tensors, which Splash quantizes itself: " +
+                             name + " is " + tensor.dtype +
+                             (quantizedStorage(tensor.dtype) ? ", as a draft quantized before stores it" : ""));
+    if (tensor.shape != shape) throw WeightStoreError("source tensor shape does not match: " + name);
     return tensor;
   }
 

@@ -77,7 +77,7 @@ class ModelFamily:
     # the order it prefers them when a repository holds several
     # (upstream.select_vision). Qwen's tower loads only exact ones, which
     # preparation copies or converts without rounding; Inkling's also Q8_0,
-    # last, whose values preparation rounds to BF16.
+    # last, whose projections preparation keeps in Q8_0.
     image_format: ImageFormat = QWEN_IMAGES
     projectors: tuple[str, ...] = ("BF16", "F32", "F16")
     # Whether a source whose tower the installer refuses serves text, with
@@ -85,6 +85,8 @@ class ModelFamily:
     # conversions hold no tower, and which 1.7.2 served as text only. Another
     # family's such source asks for --language-only.
     text_fallback: bool = False
+    # Whether its models run a looped adapter's passes (--loop-adapter).
+    loops: bool = False
 
 
 FAMILIES = (
@@ -102,6 +104,15 @@ FAMILIES = (
         "incoai/Qwen3.8-Flash-Next-DFlash2",
         QWEN,
         QWEN_SAMPLING,
+    ),
+    # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
+    # draft is RadixArk's, whose attention is causal over 16 query heads.
+    ModelFamily(
+        "Qwen4-35B-A3B",
+        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        QWEN,
+        QWEN_SAMPLING,
+        loops=True,
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
@@ -139,8 +150,9 @@ def option_report(engine_facts):
     the model, and whether it turns the reasoning on and off). Each family's
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
-    and the context its models serve: their native window, and the most past
-    it, with YaRN."""
+    the context its models serve: their native window, and the most past
+    it, with YaRN; its models' default --activations; and the sampling a
+    request of them gets where it names none."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -153,11 +165,18 @@ def option_report(engine_facts):
             "vision": family.vision,
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
+            "loops": family.loops,
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
+            "activations": engine["activations"],
+            "sampling": {
+                "temperature": family.sampling.temperature,
+                "top_p": family.sampling.top_p,
+                "top_k": family.sampling.top_k,
+            },
         }
     return report
 

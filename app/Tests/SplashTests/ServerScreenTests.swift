@@ -165,6 +165,20 @@ extension ServerScreenTests {
         rows = ServedRequest.taking(failed, at: .now, into: rows)
         #expect(rows.map(\.id) == [7] && rows.first?.end == failed)
     }
+
+    /// The server's Retry line for a run whose engine failed before its first token names the run
+    /// as its Started line did, and ends its row; the restarted engine's run of the request starts
+    /// a row of its own.
+    @Test func aRetryLineEndsTheFailedRunsRow() throws {
+        let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
+        let retried = try #require(RequestEntry("12:00:03 Retry · request 7 · after the engine restart"))
+        let rerun = try #require(RequestEntry("12:00:09 Started · request 8 · input 1,200 · cached 0"))
+        #expect(retried.outcome == .retried && retried.request == 7)
+        var rows = ServedRequest.taking(started, at: .now, into: [])
+        rows = ServedRequest.taking(retried, at: .now, into: rows)
+        rows = ServedRequest.taking(rerun, at: .now, into: rows)
+        #expect(rows.map(\.id) == [7, 8] && rows.map(\.running) == [false, true] && rows.first?.end == retried)
+    }
 }
 
 extension ServerScreenTests {
@@ -948,6 +962,22 @@ struct ServerPictures {
             window.contentView?.pageScroll?.scroll(by: 90)
             try? await Task.sleep(for: .seconds(0.3))
         }
+    }
+
+    /// A Qwen4-35B-A3B model's options, its Loop among them, which another family's model lacks.
+    @Test func aLoopedModelsOptions() async throws {
+        let fake = try FakeRuntime("splash-server-loop", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let qwen4 = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+        try fake.install(qwen4, family: "Qwen4-35B-A3B", bytes: Format.gigabytes(24))
+        let state = try await ServerScreenTests.launchedWithModels(
+            fake, families: #"{"Qwen4-35B-A3B": {"unusable": []}, "Qwen3.8-27B": {"unusable": ["--loop-adapter"]}, "Qwen3.6-35B-A3B": {"unusable": ["--loop-adapter"]}, "Flint": {"unusable": ["--loop-adapter"]}}"#)
+        defer { state.quit() }
+        state.selection = qwen4
+        state.options["--loop-adapter"] = "\(LaunchOption.loopedQwen4):mlx/default_t2"
+        await Snapshot.save("server-loop", size: CGSize(width: 1120, height: 1100), ServerView(advanced: true).environment(state))
+        state.selection = "mlx-community/Qwen3.8-27B-4bit"
+        await Snapshot.save("server-no-loop", size: CGSize(width: 1120, height: 1100), ServerView(advanced: true).environment(state))
     }
 }
 

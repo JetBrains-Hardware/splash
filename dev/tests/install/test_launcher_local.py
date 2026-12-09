@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,6 +36,10 @@ class LocalServeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SPLASH_PORT", None)
         os.environ["HF_HUB_CACHE"] = str(self.root / "cache")
+        # The preparation the launcher runs records whose each pin is in its
+        # home's Application Support (paths.PIN_OWNERS): the test's, not the
+        # account's.
+        os.environ["HOME"] = str(self.root / "home")
         keep_stop_signals(self)
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", self.root / "run"))
         self.enterContext(
@@ -182,6 +187,10 @@ class LocalServeTests(unittest.TestCase):
                 "--revision cannot be used with --model-dir",
             ),
             (
+                ["--model-dir", "model", "--draft-revision", "main"],
+                "--draft-revision cannot be used with --model-dir",
+            ),
+            (
                 ["--model-dir", "model", "--draft-model", "owner/draft"],
                 "--draft-model must be a local DFlash2 draft directory",
             ),
@@ -264,7 +273,8 @@ class LocalPreparationCommandTests(unittest.TestCase):
                 {"kind": "model", "message": "bad model"},
             ),
             (OSError("unreadable"), 1, {"kind": "internal", "message": "unreadable"}),
-            (KeyboardInterrupt(), 130, None),
+            (local.models.Stopped(signal.SIGINT), 130, None),
+            (local.models.Stopped(signal.SIGTERM), 143, None),
         ):
             with (
                 self.subTest(failure=type(failure).__name__),

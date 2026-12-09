@@ -809,6 +809,60 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
   }
 }
 
+// A strictly thinking lane (ThinkingEnds) retains none of its accepted path
+// past a selection of its close or alsoEnds, where a lane that does not think
+// strictly goes on; its selections exclude the stop tokens, so the stop token
+// its first row prefers is not selected. Lanes 0 and 1 select close at row 2,
+// lanes 2 and 3 alsoEnds at row 1, and lanes 0 and 2 think strictly; every
+// lane's draft proposes its target's selections.
+void strictThinkingEnds(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003, lanes = 4, close = 900, alsoEnds = 901;
+  static_assert(kRows >= 4, "the lanes end their thinking inside their rows");
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, lanes);
+  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, lanes);
+  std::array<SamplingPolicy, lanes> policies{};
+  const std::array<ThinkingEnds, lanes> ends{
+      {{close, alsoEnds}, {}, {close, alsoEnds}, {}}};
+  const std::array<uint32_t, lanes> endRow{2, 2, 1, 1}, endToken{close, close, alsoEnds, alsoEnds};
+  std::array<std::array<uint32_t, kRows>, lanes> chosen{};
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    policies[lane].excludesStopTokens = ends[lane].close != SPLASH_NO_TOKEN;
+    batch.inputTokens()[lane * kRows] = 7 + lane;
+    for (uint32_t row = 0; row < kRows; ++row) {
+      float *logits = batch.row(lane * kRows + row);
+      std::fill_n(logits, vocabulary, 0.0F);
+      chosen[lane][row] = row == endRow[lane] ? endToken[lane] : 10 + row;
+      logits[chosen[lane][row]] = 10.0F;
+      // The strict lanes' first rows prefer a stop token.
+      if (row == 0 && policies[lane].excludesStopTokens)
+        logits[kStopTokens.ids[0]] = 20.0F;
+      if (row + 1 < kRows)
+        batch.inputTokens()[lane * kRows + row + 1] = chosen[lane][row];
+    }
+  }
+  batch.poison();
+  CommandGraph graph;
+  sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(lanes)), kStopTokens, {});
+  const std::array<uint32_t, lanes> maximumRetained{kRows, kRows, kRows, kRows};
+  sampling.addAcceptance(graph, acceptance, blockStep(lanes), maximumRetained, kStopTokens, ends);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
+  const auto *accepted = static_cast<const uint32_t *>(acceptance.acceptedCounts.contents());
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    const bool strict = ends[lane].close != SPLASH_NO_TOKEN;
+    const uint32_t kept = strict ? endRow[lane] + 1 : kRows;
+    const std::string label = "lane " + std::to_string(lane);
+    // A cut path's every retained token is a proposal it accepted.
+    require(retained[lane] == kept && accepted[lane] == (strict ? kept : kRows - 1),
+            label + ": retained " + std::to_string(retained[lane]) + " rows and accepted " +
+                std::to_string(accepted[lane]) + ", not " + std::to_string(kept));
+    for (uint32_t row = 0; row < kept; ++row)
+      require(batch.outputTokens()[lane * kRows + row] == chosen[lane][row],
+              label + ": row " + std::to_string(row) + " selected another token");
+  }
+}
+
 // Extreme repetition penalties saturate instead of overflowing: every
 // candidate the penalty drives to the same float limit ties, greedy takes the
 // lowest id among them, and sampling draws evenly among the lowest ids top-k
@@ -2272,6 +2326,21 @@ void speculativeWholeVocabulary(MetalBackend &backend) {
 // reference does and take about as long as an ordinary row's search: even
 // key splits bound every search to a few passes, where pivots at distances
 // of the temperature alone once took thousands and stalled the batch.
+//
+// kExtremeSearchBound is how many ordinary searches an extreme one may take.
+// What it guards against is a search of hundreds or thousands of passes. The
+// extreme searches' time does not follow the ordinary one's: on a quiet
+// 12-core M6, 1.7.4's ordinary search took 0.48 to 1.32 ms and 1.7.5's takes
+// 0.41 to 0.45, while the saturated tail's kept its 3.6 to 4.8 ms on both, so
+// its ratio rose from 3 to 9 to 7.9 to 11.6; on a 16-core M5 Pro it read 8.2
+// and 9.6 beside another GPU job (ordinary 0.47 and 0.56 ms). A bound of 8
+// failed every quiet run of 1.7.5 on the M6, and one in three of 1.7.4's,
+// whenever its ordinary search ran fast. 24 is twice the largest ratio
+// measured, far under a search that does not converge: on a 32-core M5 Max,
+// whose saturated tail reads 3.1 ordinary searches, the same search run eight
+// times over in the timed command reads 28.8 and fails, and four times over
+// 8.3 and passes (a scratch build).
+constexpr double kExtremeSearchBound = 24.0;
 void extremeSearches(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
   Sampling sampling(vocabulary);
@@ -2338,7 +2407,7 @@ void extremeSearches(MetalBackend &backend) {
                         referenceDistribution(batch.row(row), vocabulary,
                                               c.policy),
                         std::string(c.name) + " row " + std::to_string(row));
-    require(seconds <= 8.0 * ordinary,
+    require(seconds <= kExtremeSearchBound * ordinary,
             std::string(c.name) + ": the search took " +
                 std::to_string(seconds / ordinary) + " times an ordinary one");
   }
@@ -3415,7 +3484,7 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
       lanes.push_back({7, 2, 0, 3, DraftCalibration{}, policy.temperature,
                        uint64_t{random.next()} << 32 | random.next()});
     CommandGraph layout;
-    selector.add(layout, trees, codebooks, DraftVocabulary{}, lanes);
+    selector.add(layout, trees, codebooks, DraftVocabulary{}, vocabulary, lanes, SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
     DraftSelector::addVerifyRows(layout, trees, step);
     static_cast<void>(backend.submitCommandAsync(layout.dispatches()).wait());
     // Each row's logits: its tree row's, the anchor's, a child's or a
@@ -3619,6 +3688,8 @@ int main(int argc, char **argv) {
     unconstrainedRowsIgnoreMasks(backend);
     stage = "packed lanes of mixed row counts";
     packedLanes(backend);
+    stage = "the end of strict thinking";
+    strictThinkingEnds(backend);
     stage = "tree selections";
     treeSelections(backend);
     stage = "child tests";
