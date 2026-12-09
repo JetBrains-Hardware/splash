@@ -115,7 +115,7 @@ tokens when memory permits. To override a setting, pass it to `splash serve`.
 | `--max-context 100K` | Set the context limit. |
 | `--language-only` | Skip vision and serve text only. |
 | `--data-dir DIR` | Keep the models, downloads, caches and keys Splash writes under one directory (also `SPLASH_DATA`). |
-| `--kv-format bf16` | Use BF16 KV cache. Default: INT8. |
+| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |
