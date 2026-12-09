@@ -215,7 +215,12 @@ def _start(arguments, source, output):
     server's, such as SPLASH_API_KEY, reaches a process parsing untrusted
     PDFs; with -B it writes no bytecode, which the profile would refuse."""
     return subprocess.Popen(
-        [*_sandbox(), sys.executable, *([] if getattr(sys, "frozen", False) else ["-B"]), *arguments],
+        [
+            *_sandbox(),
+            sys.executable,
+            *([] if getattr(sys, "frozen", False) else ["-B"]),
+            *arguments,
+        ],
         stdin=source,
         stdout=output,
         stderr=subprocess.DEVNULL,

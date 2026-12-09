@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 16;
+inline constexpr uint16_t kProtocolVersion = 18;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -140,14 +140,18 @@ validateLimits(const ProtocolLimits &limits);
 //  106 u32 thinking end token count, u32 thinkingBudget.alsoEnds, zero
 //      without a budget
 //  114 u32 headTokens
+//  118 u32 thinking start token count, zero without a self-opening budget
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
-// low and high halves), the image pixels, the score tokens and the thinking
-// end tokens.
-inline constexpr uint64_t kRequestFixedBytes = 118;
+// low and high halves), the image pixels, the score tokens, the thinking
+// end tokens and the thinking start tokens.
+inline constexpr uint64_t kRequestFixedBytes = 122;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
-// A thinking budget's end holds 1 to this many tokens.
+// A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
+// its start, where the model opens its thinking itself, at most
+// kMaximumThinkingStartTokens.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
+inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
 
 // The request flags word holds the RequestFlag bits and this one, which asks
 // for PromptProgressEvents while the prompt prefills.
@@ -189,7 +193,8 @@ struct RequestFrame {
   uint32_t flags = 0;
   // The request's cache_salt as the server hashed it; zero without one.
   engine::CacheSalt cacheSalt;
-  // Only a request that generates inside a thinking block has one; a score
+  // Only a request whose thinking a budget caps has one, whether the
+  // generation prompt opened it or the model opens it itself; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
 
@@ -208,7 +213,8 @@ struct RequestFrame {
 //                  u32 vocabularySize, u32 maskRows, u32 stop token count,
 //                  u32 stop tokens
 //   Start          u64 requestId, u32 lane, u32 matchedPromptTokens,
-//                  u32 prefixTokens, u8 stateSource, u8 lostState
+//                  u32 prefixTokens, u8 stateSource, u8 lostState, u8 reuseEnd,
+//                  u32 reuseEndTokens
 //   PromptProgress u64 requestId, u32 processedTokens, u64 elapsedMicros
 //   Tokens         u64 requestId, u32 sequenceOffset, u32 count, u32 tokens
 //   MaskRequest    u64 requestId, u64 maskRequestId, u32 wordsPerMask,
@@ -219,8 +225,8 @@ struct RequestFrame {
 //                  u32 acceptedDraftTokens, u32 speculative cycles, u32 count,
 //                  f32 option logits
 //   Error          u8 failureClass, u8 retryable, u32 retryAfterSeconds,
-//                  u64 requestId, u32 code bytes, u32 message bytes, the code,
-//                  the message
+//                  u64 requestId, u8 capacityLimit, u32 fitsTokens, u32 code
+//                  bytes, u32 message bytes, the code, the message
 //   StatusJson     u64 correlationId, the JSON
 //   StartFailed    u8 kind, u8 bound, u64 requiredBytes, u64 budgetBytes,
 //                  u32 planContextTokens, u32 message bytes, the message
@@ -306,6 +312,8 @@ struct StartEvent {
   uint32_t prefixTokens = 0;
   engine::StateSource stateSource = engine::StateSource::None;
   bool lostState = false;
+  engine::ReuseEnd reuseEnd = engine::ReuseEnd::NothingMatched;
+  uint32_t reuseEndTokens = 0;
 
   bool operator==(const StartEvent &) const = default;
 };
@@ -374,6 +382,9 @@ struct ErrorEvent {
   // For a retryable request error, the seconds after which a retry may
   // succeed, as when the SSD cache's write budget refills; 0 for at once.
   uint32_t retryAfterSeconds = 0;
+  // For a request that cannot fit even alone, what it lacked and the prompt
+  // tokens that fit (engine::CapacityShortfall); none otherwise.
+  engine::CapacityShortfall capacity{};
 
   bool operator==(const ErrorEvent &) const = default;
 };

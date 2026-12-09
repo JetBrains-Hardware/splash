@@ -3,6 +3,7 @@
 #include "ops/Vision.hpp"
 #include "DFlashDraft.hpp"
 #include "ExpertChunkLayout.hpp"
+#include "GgufImage.hpp"
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
@@ -45,13 +46,18 @@ using TargetWeights =
 // slots, the share the model's plan sets (model/ExpertStore.hpp,
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
-// which KV reads share.
+// which KV reads share. The target's 16-bit projections load as `weights`
+// says (gguf::float16Planes, --weights). With tableFileCache, a streamed MLX
+// table reads its scales and biases through the file cache while the host
+// has room for them (SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
+  bool tableFileCache = false;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
+  gguf::Float16Weights weights = gguf::Float16Weights::Published;
 };
 
 struct LoadedModel final {
@@ -145,6 +151,9 @@ struct RuntimeContext final {
   // The lanes its arenas hold, the most requests it runs at once, as its
   // start chose them (QwenTargetGeometry::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether its context may reach sharded selection, as its start's plan
+  // holds it (QwenTargetGeometry::shardedSelection).
+  bool shardedSelection = true;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -191,12 +200,13 @@ loadModel(metal::MetalBackend &backend,
 // to too (Flash-Next Q2_0's largest, 743 MiB, of an M5 Max's 21 GiB); with
 // `streamedTableBytes`, its table streams through a row cache of that many
 // bytes on `readers`, as its whole image may exceed that buffer (Flash-Next's
-// 27,466 MiB).
+// 27,466 MiB). Its 16-bit projections plan as `weights` says.
 [[nodiscard]] QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend,
                                                        const std::filesystem::path &root,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
-                                                       std::shared_ptr<SsdReaders> readers);
+                                                       std::shared_ptr<SsdReaders> readers,
+                                                       gguf::Float16Weights weights);
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
@@ -224,12 +234,14 @@ struct StreamedParts final {
 };
 // The lane state and arenas of `model`'s geometry with `parts` streaming,
 // whatever streams of it as it loaded, of a runtime of `lanes` lanes
-// (QwenTargetGeometry::lanes).
+// (QwenTargetGeometry::lanes), with sharded selection's scratch where
+// `shardedSelection` (ModelMemoryPlan::plannedWithShardedSelection; the
+// engine's plan takes it in later, ModelMemoryPlan::holdShardedSelection).
 [[nodiscard]] ModelMemoryPlan
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
-                     uint32_t lanes = ExecutionLimits::defaultLanes);
+                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
@@ -237,7 +249,8 @@ plannedRuntimeMemory(const LoadedModel &model,
                                                    const QwenTargetGeometry &target,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                                    ops::GdnStateFormat stateFormat, StreamedParts parts,
-                                                   uint32_t lanes = ExecutionLimits::defaultLanes);
+                                                   uint32_t lanes = ExecutionLimits::defaultLanes,
+                                                   bool shardedSelection = true);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

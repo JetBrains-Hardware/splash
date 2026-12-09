@@ -52,7 +52,10 @@ class RequestContractTests(HarnessTestCase):
             (
                 "/v1/chat/completions",
                 {
-                    "messages": messages,
+                    "messages": [
+                        {"role": "system", "content": "Be brief.", "tools": None},
+                        *messages,
+                    ],
                     "max_tokens": 16,
                     "stream_options": {"include_usage": None},
                     **dict.fromkeys(
@@ -87,12 +90,43 @@ class RequestContractTests(HarnessTestCase):
                 },
             ),
             (
+                "/v1/chat/completions",
+                {
+                    "messages": messages,
+                    "response_format": {"type": "text", "json_schema": None},
+                },
+            ),
+            (
                 "/v1/responses",
                 {
                     "input": "Hi",
                     **dict.fromkeys(
                         ("model", "instructions", "tools", "reasoning", "truncation")
                     ),
+                },
+            ),
+            (
+                # openai-python's EasyInputMessage and CustomTool as
+                # model_dump() writes them.
+                "/v1/responses",
+                {
+                    "input": [
+                        {"content": "Hi", "role": "user", "phase": None, "type": None}
+                    ],
+                    "tools": [
+                        {
+                            "name": "apply_patch",
+                            "type": "custom",
+                            **dict.fromkeys(
+                                (
+                                    "allowed_callers",
+                                    "defer_loading",
+                                    "description",
+                                    "format",
+                                )
+                            ),
+                        }
+                    ],
                 },
             ),
             (
@@ -161,7 +195,8 @@ class RequestContractTests(HarnessTestCase):
             ({"temperature": 5}, "temperature must be"),
             ({"seed": -(2**63) - 1}, "seed must be"),
             ({"priority": "urgent"}, "priority must be"),
-            ({"n": 2}, "n and logprobs"),
+            ({"n": 2}, "n, logprobs and top_logprobs"),
+            ({"top_logprobs": 3}, "n, logprobs and top_logprobs"),
         )
         # The valid request shows that the PDF otherwise reaches the renderer.
         for fields, message in (*invalid, ({}, rendering)):

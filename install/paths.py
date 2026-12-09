@@ -1,14 +1,9 @@
 """Immutable program files and writable per-user data, for source or release.
 
-SPLASH_DATA, or `splash serve --data-dir`, names one directory the data
-Splash writes goes under: installed models (Layout), and unless set
-otherwise the Hub cache, temporary files, the persistent cache, the Neural
-Engine's calibration, the thinking key and crash traces
-(launcher.data_environment). Without it, a release writes under
-~/Library/Application Support/Splash and a source checkout under itself.
-The locks of the program's own installation and of its ports stay in
-RUNTIME, whatever the data directory: an upgrade replaces the program every
-data directory runs, and a port is the machine's.
+SPLASH_DATA_DIR selects upstream's model and thinking-key directory. Junie's
+--data-dir / SPLASH_DATA also gathers downloads, temporary files and caches;
+layout() gives that explicit choice priority. Runtime locks and shared Hub
+pin ownership records retain their upstream locations.
 """
 
 import os
@@ -18,13 +13,44 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGED = (ROOT / "release.json").is_file()
-# The frozen server build_server.sh builds: one executable, no interpreter.
+# The frozen server has one executable instead of a Python interpreter.
 FROZEN = bool(getattr(sys, "frozen", False))
-DATA = Path.home() / "Library/Application Support/Splash" if PACKAGED else ROOT
-MODELS = DATA / "models" if PACKAGED else ROOT / "install/models"
-RUNTIME = DATA / "runtime" if PACKAGED else ROOT / "build/runtime"
+
+
+def data_directory(value):
+    """The data directory SPLASH_DATA_DIR's `value` names, ~ and ~USER
+    expanded; None for no value. A relative one, or one of a user who has no
+    home, is refused: the models and the thinking key would move with each
+    program's working directory."""
+    if not value:
+        return None
+    path = Path(os.path.expanduser(value))
+    if not path.is_absolute():
+        raise SystemExit(
+            f"error: SPLASH_DATA_DIR must be an absolute path, not {value!r}"
+        )
+    return path
+
+
+_NAMED = data_directory(os.environ.get("SPLASH_DATA_DIR"))
+_SUPPORT = Path.home() / "Library/Application Support/Splash"
+# The user's data, the thinking key and the models: the directory
+# SPLASH_DATA_DIR names, else Application Support, where a source checkout
+# keeps the key alone, its models in its tree.
+DATA = _NAMED or _SUPPORT
+MODELS = DATA / "models" if PACKAGED or _NAMED else ROOT / "install/models"
+# The locks and serve records of the servers, which SPLASH_DATA_DIR never
+# moves: every server, an upgrade (dev/tools/install.sh) and a source build see
+# all of them, whatever data directory each runs with.
+RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
+# Whose each Hub cache pin is: the selection link its folder is named for
+# (hub.pin_owner), recorded under that name by every models root of the user, a
+# source checkout's too, so that one can tell another's that went
+# (hub.release). SPLASH_DATA_DIR never moves it.
+PIN_OWNERS = _SUPPORT / "pin-owners"
 PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
 BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")
+
 DATA_VARIABLE = "SPLASH_DATA"
 
 
@@ -64,9 +90,8 @@ def custom_data_dir():
 
 
 def layout(data=None) -> Layout:
-    """The layout of data, a custom data directory, or without one of
-    SPLASH_DATA's, or else the default: a release's per-user directory, or
-    the source checkout's own folders."""
+    """Explicit data, SPLASH_DATA, or the upstream layout (SPLASH_DATA_DIR
+    when set, otherwise the release's or source checkout's defaults)."""
     if data is None:
         data = custom_data_dir()
     if data is None:

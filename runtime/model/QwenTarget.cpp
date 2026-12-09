@@ -46,10 +46,17 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's
-  // rows (DFlashDraft), the head's shape over fewer of them.
+  // rows (DFlashDraft), the head's shape over fewer of them; over its
+  // narrower subset, planned as the subset's view (Projection::plannedAs).
   ops::ProjectionShape subset = logits.shape();
   subset.outputSize = draftVocabulary.columns(vocabularySize);
   decodeProjections.push_back(subset);
+  if (narrowDraftVocabulary != ops::DraftVocabulary{}) {
+    ops::ProjectionShape narrow = subset;
+    narrow.outputSize = narrowDraftVocabulary.columns(vocabularySize);
+    narrow.planOutputs = subset.outputSize;
+    decodeProjections.push_back(narrow);
+  }
   for (auto *shapes : {&prefillProjections, &decodeProjections, &gateUpProjections}) {
     std::sort(shapes->begin(), shapes->end());
     shapes->erase(std::unique(shapes->begin(), shapes->end()), shapes->end());
@@ -93,7 +100,9 @@ const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
 
-void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &) {}
+void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &, std::span<const uint32_t>) {}
+
+void QwenTarget::startVerifyReads() {}
 
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
 
@@ -183,7 +192,11 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     else if (geometry_.stateLayout.auxiliaryBytes && !sequence.auxiliaryIn)
       throw std::invalid_argument("Qwen decode lane without its auxiliary state");
     step.chunks[index] = sequence.chunk;
-    step.pageTables[index] = sequence.pageTable;
+    if (sequence.pageTables.size() != geometry_.kvLayout.blockPages())
+      throw std::invalid_argument("a Qwen prefill sequence's page tables do not match its blocks' pages");
+    step.pageTables.resize(sequence.pageTables.size());
+    for (size_t page = 0; page < sequence.pageTables.size(); ++page)
+      step.pageTables[page][index] = sequence.pageTables[page];
   }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
@@ -196,16 +209,17 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace));
+                                              geometry_.kvLayout, workspace,
+                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, {.windowTokens = window}));
 }
 
-void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t extentPages,
+void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                                  std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
                                  uint32_t laneRows, const metal::MetalBuffer &paths) const {
-  ops::PagedAttention::addPathCommit(graph, layout, extentPages, pageTables, committed, laneRows, paths);
+  ops::PagedAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 
 void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
@@ -304,7 +318,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
-  const std::span<const metal::MetalBuffer> pageTables = std::span(step.pageTables).first(sequences.size());
+  const std::span<const metal::MetalBuffer> pageTables =
+      std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size());
   linear.add(step.graph,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
@@ -343,7 +358,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       const PrefillKv history =
           step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
                                kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
-                               {sequence.pageTable, step.kvLayers[layer]});
+                               {pageTables[index], step.kvLayers[layer]});
       histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
     }
   }

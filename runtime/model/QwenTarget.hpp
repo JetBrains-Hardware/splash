@@ -89,15 +89,17 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 
 // The rows every tensor a decode step's plans store rows in holds, for steps
 // of up to `lanes` lanes: the most the decode tiles store a step of the most
-// rows in (ops::stagedStorageRows), its rows on the staged tile and its row
-// groups, and past 32 rows the int8 tiles' groups of 32 (96 rows at five
-// lanes, 128 at seven): the decode arena's row and target step tensors, and a
-// target's own step scratch (Qwen4Steps).
+// rows in (ops::stagedStorageRows, ops::matrixStorageRows), its rows on the
+// staged tile and its row groups, past 32 rows the int8 tiles' groups of 32
+// (96 rows at five lanes, 128 at seven), and the matrix tile's 16-row
+// fragments: the decode arena's row and target step tensors, and a target's
+// own step scratch (Qwen4Steps).
 [[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes) noexcept {
   static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH) <= ops::kMaximumStagedRows,
                 "the decode tiles hold a decode step of the most lanes");
   const uint32_t rows = ExecutionLimits::stepRows(lanes);
-  return std::max(ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true));
+  return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
+                   ops::matrixStorageRows(rows)});
 }
 
 // Runtime-visible tensor geometry shared by the supported Qwen hybrid
@@ -120,6 +122,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and a target's own scratch hold, as its start chose them
   // (RuntimeResourcesConfig::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether a lane's history may pass the QSA selection's sharding threshold
+  // in the context the runtime serves, where a decode step's scratch holds
+  // the sharded passes': its start's plan decides it from that context
+  // (ModelMemoryPlan::holdShardedSelection), and a runtime that cannot reach
+  // it reserves none and selects in one pass.
+  bool shardedSelection = true;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
   // The format of the sparse MoE blocks' routers, which their plans follow
@@ -209,7 +217,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
-             ids.back() < draftReadableLayers();
+             ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
@@ -270,7 +278,9 @@ struct QwenTargetPrefillSequence final {
   std::span<const uint32_t> tokens;
   QwenTargetRequest request;
   kv::ChunkedPrefillParams chunk;
-  metal::MetalBuffer pageTable;
+  // Its page tables, one per page of a block (kv::Layout::blockPages): a
+  // layer reads the table of the page that holds it (kv::Layout::blockPage).
+  std::span<const metal::MetalBuffer> pageTables;
   // Its pages' block index, for a layout with one (ops::BlockIndex::tables).
   metal::MetalBuffer indexTable;
   std::span<const metal::MetalBuffer> convolutionIn;
@@ -408,7 +418,8 @@ struct QwenTargetCommitBuffers final {
 // cell the verify wrote, which holds the state before its rows, the lanes'
 // decode tapes and the offset of the verify's slot in them; for a family's
 // auxiliary state, the lane's before the step, which its commit reads
-// (QwenTargetCommitBuffers::auxiliaryIn); and the cached cell, which takes
+// (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
+// the step, its anchor's; and the cached cell, which takes
 // the GDN state's codes, and its auxiliary state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
@@ -417,6 +428,7 @@ struct QwenTargetFoldBuffers final {
   metal::MetalBuffer gdnTape;
   uint64_t stepSlot = 0;
   metal::MetalBuffer auxiliaryIn;
+  uint32_t position = 0;
   metal::MetalBuffer fold;
   metal::MetalBuffer foldAuxiliary;
 };
@@ -452,8 +464,8 @@ inline void includeMixer(QwenTargetGeometry &geometry, const QwenMixerWeights &m
 void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn);
 
 // The projections a family's layers and head dispatch beyond their mixers',
-// dense FFNs' and MoE blocks' (qwenTargetGeometry): none, but
-// Qwen3.8-Flash-Next's (model/Qwen4Exp.hpp).
+// dense FFNs' and MoE blocks' (qwenTargetGeometry): none, but the Qwen4
+// architecture's (model/Qwen4Exp.hpp).
 template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, const Weights &) {}
 
 // The geometry of a target of `weights` whose DFlash2 draft reads the output
@@ -483,8 +495,9 @@ template <class Weights>
 // residual of one row (a dense SwiGLU and a MoE block's routing and
 // experts), the draft's captures and the normed head; each family composes
 // them into its layers and residual: the Qwen3.5 architecture's
-// (Qwen3.8-27B, Qwen3.6-35B-A3B and Flint, model/QwenTarget.cpp) and
-// Qwen3.8-Flash-Next's (model/Qwen4ExpTarget.cpp).
+// (Qwen3.8-27B, Qwen3.6-35B-A3B and Flint, model/QwenTarget.cpp) and the Qwen4
+// architecture's (Qwen3.8-Flash-Next and Qwen4-35B-A3B,
+// model/Qwen4ExpTarget.cpp).
 // A family that needs more of a step than the buffers the runtime binds
 // keeps that scratch itself (qwenTargetScratchBytes) and makes its own
 // inputs of the step's tokens; the runtime calls the same functions for
@@ -539,8 +552,17 @@ public:
                                 metal::MetalBuffer captured) const;
   // Writes the inputs the target makes on the CPU of batch lane `lane`'s
   // verify rows, those from `position` on of `request`, before the cycle's
-  // commands are encoded.
-  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // commands are encoded. `path`, the tokens of the lane's verify path from
+  // its first row on that the CPU knows before the draft runs (a decode
+  // step's anchor and its host chain, of which the step verifies some
+  // prefix; none for a warmup), lets the target read what those rows read
+  // while the draft runs (startVerifyReads).
+  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                 std::span<const uint32_t> path);
+  // Starts the reads the cycle's prepareVerifyLane calls prepared, once its
+  // draft went to the GPU: waking the readers before, on the engine thread,
+  // delays the draft's part.
+  virtual void startVerifyReads();
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
@@ -571,10 +593,10 @@ public:
   // Whether addStateFold gives the whole state a lane holds at a boundary
   // inside a verify's retained rows, so that decode captures states
   // (Model::capturesInDecode): the GDN state's fold, and a family's own of
-  // its auxiliary state (Inkling-2-Mini's convolutions). A family whose
-  // commit alone writes its auxiliary state, after every retained row
-  // (Qwen3.8-Flash-Next's PLE history and its indexer's pending keys),
-  // folds none.
+  // its auxiliary state, its commit's dispatches over the path's first rows
+  // (Inkling-2-Mini's convolutions, the Qwen4 architecture's PLE history and
+  // its indexer's pending keys). A family with auxiliary state folds it only
+  // where it says so.
   [[nodiscard]] virtual bool foldsState() const noexcept;
   // After a verify's acceptance in a step of `step`, the state after its
   // first `rows` rows of one lane, which the lane's next step would hold had
@@ -590,7 +612,7 @@ public:
   // every attention layer (ops::PagedAttention::addPathCommit, whose
   // arguments these are): the shared attention's, or a family's that stores
   // its K/V through its own operator.
-  virtual void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t extentPages,
+  virtual void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                                std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
   // The table rows a lane's rows of the last step read (`rows`, its rows of
@@ -615,10 +637,11 @@ protected:
     uint32_t rows;
     std::span<const SplashKvLayer> kvLayers;
     SpilledKvReads &spilled;
-    // Each sequence's chunk and page table, in sequence order, as the
-    // attention layers take them.
+    // Each sequence's chunk, and its page table of each page of a block, in
+    // sequence order, as the attention layers take them: those of the page
+    // that holds a layer (layerTables).
     std::array<kv::ChunkedPrefillParams, ExecutionLimits::maximumBatchWidth> chunks{};
-    std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> pageTables{};
+    std::vector<std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>> pageTables{};
     // The sequences' attention plan, which every attention layer runs, and
     // with a sliding window (kv::Layout::windowTokens) their windowed plan,
     // which the sliding layers run instead (planAttention).
@@ -813,8 +836,9 @@ protected:
   // their rows of `output`; nothing when it outputs every row.
   void addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact, const metal::MetalBuffer &output) const;
   // The draft's capture of `rows`, a step's rows of target layer id `id`
-  // (the layer's output, or the rows passed into it where the family's
-  // drafts read layer inputs, QwenTargetDimensions::draftReadsLayerInputs),
+  // (the layer's output, the rows passed into it where the family's drafts
+  // read layer inputs, QwenTargetDimensions::draftReadsLayerInputs, or the
+  // next layer's mixer mix where they read that, draftReadsNextMix),
   // when the draft reads the id: a decode step's every row, a prompt chunk's
   // those its sequences' captures name (forEachPrefillCapture).
   void addDraftCapture(const PrefillStep &step, uint32_t id, metal::MetalBuffer rows) const;

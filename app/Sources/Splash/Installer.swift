@@ -136,6 +136,9 @@ final class Installer {
     /// The download of the model's own files. A model's draft downloads first; it is small, and
     /// a bar that filled for it and started over would mislead, so it shows as preparation.
     private(set) var progress: Progress?
+    /// The download of the model's draft, which the download's row counts in words while the
+    /// model's own has not begun: all a check for updates fetches where it replaces the draft.
+    private(set) var draftProgress: Progress?
     /// The last installation that failed: its model and why.
     private(set) var failure: (model: String, message: String)?
     /// What the installer does with a model: downloads it, checks an installed one for updates,
@@ -211,6 +214,7 @@ final class Installer {
         self.model = model
         self.work = work
         progress = nil
+        draftProgress = nil
         began = nil
         failure = nil
         finished = nil
@@ -241,7 +245,8 @@ final class Installer {
     }
 
     /// Stops the download: SIGINT, as Ctrl+C sends, then SIGKILL if it is still running 5 s later.
-    /// The installer removes what a killed download left behind the next time it downloads.
+    /// The files it finished stay in the Hugging Face cache, for the model's next download to go on
+    /// from; its partial files go at the app's next launch (`install/cached.py`), or at that download.
     func cancel() {
         guard let child else { return }
         cancelled = true
@@ -279,8 +284,12 @@ final class Installer {
             self.freed = freed
             return
         }
-        guard let event = Progress(line: line) else { return }
-        guard let model, event.repo == model.split(separator: ":")[0] else { return }
+        guard let event = Progress(line: line), let model else { return }
+        // The installer downloads from two repositories: the draft's, then the model's own.
+        guard event.repo == model.split(separator: ":")[0] else {
+            draftProgress = event
+            return
+        }
         if began == nil { began = (.now, event.done) }
         progress = event
     }
@@ -292,6 +301,7 @@ final class Installer {
         guard let model else { return }
         self.model = nil
         progress = nil
+        draftProgress = nil
         // A removal that failed may have removed the model all the same: the list says.
         if work == .removal { changed() }
         if status == 0 {

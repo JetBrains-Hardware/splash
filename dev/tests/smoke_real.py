@@ -207,12 +207,16 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
     identity = status.get("identity", {})
     kv = kv_identity(identity)
     actual = kv.get("format")
-    require(actual in ("int8", "bf16"), "unknown KV format")
+    # Each format's quantization and scale type, as /status names them.
+    formats = {
+        "int8": ("symmetric_int8", "float32"),
+        "bf16": ("none", "none"),
+        "nvfp4": ("e2m1_block16", "float8_e4m3"),
+    }
+    require(actual in formats, "unknown KV format")
     if kv_format is not None:
         require(actual == kv_format, "runtime KV format differs from requested format")
-    quantization, scale_type = (
-        ("symmetric_int8", "float32") if actual == "int8" else ("none", "none")
-    )
+    quantization, scale_type = formats[actual]
     require(kv.get("quantization") == quantization, "wrong KV quantization")
     require(kv.get("scale_type") == scale_type, "wrong KV scale type")
 
@@ -858,7 +862,8 @@ def run(port: int, model: str) -> None:
     if switch:
         run_thinking_budget_under_grammar(port, model, schema)
     else:
-        # A budget caps only thinking the generation prompt opened.
+        # The check needs reasoning at every budget, which a model that
+        # opens its reasoning itself may leave out.
         print(
             "thinking budget under a grammar: skipped, the model opens its "
             "reasoning itself",
@@ -1437,19 +1442,17 @@ def wait_for_timeout_cleanup(port: int, before: dict) -> None:
         )
         delta = {
             key: after["requests"][key] - before["requests"][key]
-            for key in ("submitted", "completed", "cancelled", "failed")
+            for key in ("submitted", "completed", "cancelled", "timed_out", "failed")
         }
+        # Whether the frontend's cancel or the native deadline finishes it, the
+        # engine counts a request its deadline ended timed out, and only so.
         require(
-            delta["submitted"] == 1 and delta["completed"] == 0,
-            f"unexpected scoring timeout outcome: {delta!r}",
+            delta["submitted"] == 1
+            and delta["completed"] == delta["cancelled"] == delta["failed"] == 0
+            and delta["timed_out"] in (0, 1),
+            f"score did not end timed out exactly once: {delta!r}",
         )
-        terminal = (delta["cancelled"], delta["failed"])
-        require(
-            terminal in ((0, 0), (1, 0), (0, 1)),
-            f"score did not terminate exactly once: {delta!r}",
-        )
-        # Frontend cancellation or the native deadline can finish first.
-        if terminal != (0, 0) and after["transport"]["pending"] == 0:
+        if delta["timed_out"] and after["transport"]["pending"] == 0:
             return
         require(time.monotonic() < limit, "scoring timeout cleanup did not finish")
         time.sleep(0.5)
@@ -1657,10 +1660,13 @@ def run_judgments(port: int, model: str, nonce: str) -> None:
 
 
 # What a persistent cache keeps under its --cache-dir, one directory per
-# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, the lock,
-# and while a process serves or a start is on probation, a mark of that.
+# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, and of a
+# model with sliding-window layers (Inkling-2-Mini, Flint) the KV pages'
+# window parts in a pair of their own, the lock, and while a process serves
+# or a start is on probation, a mark of that.
 CACHE_NAMESPACE = re.compile(r"[0-9a-f]{1,64}")
 CACHE_FILES = {"kv.slots", "kv.records", "state.slots", "state.records"}
+WINDOW_FILES = {"kv-window.slots", "kv-window.records"}
 
 
 @contextlib.contextmanager
@@ -1682,8 +1688,9 @@ def serving(arguments, **options):
 
 def require_closed_cache(root: Path) -> None:
     """The one cache under root is as a clean close leaves it: a 0700
-    namespace directory of the tier's files and a lock nobody holds, without
-    a mark of serving or probation."""
+    namespace directory of the tier's files, a windowed model's window pair
+    whole or not at all, and a lock nobody holds, without a mark of serving
+    or probation."""
     entries = sorted(root.iterdir())
     require(
         len(entries) == 1
@@ -1695,7 +1702,11 @@ def require_closed_cache(root: Path) -> None:
     mode = stat.S_IMODE(directory.stat().st_mode)
     require(mode == 0o700, f"the cache namespace has mode {mode:o}")
     names = {path.name for path in directory.iterdir()}
-    require(names == CACHE_FILES | {"lock"}, f"the closed cache holds {sorted(names)}")
+    require(
+        names - WINDOW_FILES == CACHE_FILES | {"lock"}
+        and names & WINDOW_FILES in (set(), WINDOW_FILES),
+        f"the closed cache holds {sorted(names)}",
+    )
     with (directory / "lock").open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1821,7 +1832,9 @@ def add_server_arguments(parser):
         "--max-concurrent-requests)",
     )
     parser.add_argument("--max-image-pixels", type=int)
-    parser.add_argument("--kv-format", choices=("int8", "bf16"), default="int8")
+    parser.add_argument(
+        "--kv-format", choices=("int8", "bf16", "nvfp4"), default="int8"
+    )
     parser.add_argument(
         "--cached-states",
         choices=("int8", "exact"),

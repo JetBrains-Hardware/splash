@@ -13,7 +13,7 @@ namespace splash::engine {
 namespace {
 
 // The order extents of each form are compacted and released in.
-constexpr std::array kForms{kv::PageForm::Full, kv::PageForm::Slim, kv::PageForm::Index};
+constexpr std::array kForms = kv::kAllPageForms;
 
 } // namespace
 
@@ -251,10 +251,12 @@ metal::AllocationResult KvPool::allocateExtent(uint32_t extent, kv::PageForm for
   const metal::AllocationResult allocated = storage_.allocateExtent(extent, form);
   if (allocated) {
     ++extentAllocations_;
-    extentAllocateMaxMilliseconds_ =
-        std::max(extentAllocateMaxMilliseconds_, millisecondsSince(start));
     extents_[extent].form = form;
     setExtentAllocated(extent, true);
+    // Sampled after the pool's own bookkeeping, so the maximum prices the
+    // whole operation the serving loop waits on, not the storage call alone.
+    extentAllocateMaxMilliseconds_ =
+        std::max(extentAllocateMaxMilliseconds_, millisecondsSince(start));
   }
   return allocated;
 }
@@ -263,9 +265,10 @@ void KvPool::releaseExtent(uint32_t extent) {
   const auto start = AwakeClock::now();
   storage_.releaseExtent(extent);
   ++extentReleases_;
+  setExtentAllocated(extent, false);
+  // After the bookkeeping, as in allocateExtent.
   extentReleaseMaxMilliseconds_ =
       std::max(extentReleaseMaxMilliseconds_, millisecondsSince(start));
-  setExtentAllocated(extent, false);
 }
 
 std::vector<KvPool::ExtentCounts> KvPool::extentCounts() const {
@@ -355,7 +358,6 @@ uint32_t KvPool::unfixedExtents(std::span<const uint32_t> fixed, kv::PageForm fo
 KvPoolSnapshot KvPool::snapshot() const {
   KvPoolSnapshot result;
   result.index = formSnapshot(kv::PageForm::Index);
-  result.slim = formSnapshot(kv::PageForm::Slim);
   for (const kv::PageForm form : kForms) {
     const KvPoolFormSnapshot each = formSnapshot(form);
     result.pagesAllocated += each.pagesAllocated;

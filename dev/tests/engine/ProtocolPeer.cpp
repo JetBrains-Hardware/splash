@@ -102,11 +102,12 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u64(request.cacheSalt.lo);
   out.u64(request.cacheSalt.hi);
   const ThinkingBudget thinking =
-      request.thinkingBudget.value_or(ThinkingBudget{.tokens = kNoThinkingBudget});
+      request.thinkingBudget.value_or(ThinkingBudget{kNoThinkingBudget, {}, 0});
   out.u32(thinking.tokens);
   out.u32(static_cast<uint32_t>(thinking.end.size()));
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
+  out.u32(static_cast<uint32_t>(thinking.start.size()));
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -121,6 +122,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.raw(request.imagePixels);
   out.words(request.scoreTokens);
   out.words(thinking.end);
+  out.words(thinking.start);
   return FrameType::Request;
 }
 
@@ -191,6 +193,8 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.prefixTokens = in.u32();
     event.stateSource = static_cast<engine::StateSource>(in.u8());
     event.lostState = in.u8() != 0;
+    event.reuseEnd = static_cast<engine::ReuseEnd>(in.u8());
+    event.reuseEndTokens = in.u32();
     return event;
   }
   case FrameType::PromptProgress: {
@@ -240,6 +244,8 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.retryable = in.u8() != 0;
     event.retryAfterSeconds = in.u32();
     event.requestId = in.u64();
+    event.capacity.limit = static_cast<engine::CapacityLimit>(in.u8());
+    event.capacity.fitsTokens = in.u32();
     const uint32_t codeBytes = in.u32();
     const uint32_t messageBytes = in.u32();
     event.code = in.text(codeBytes);

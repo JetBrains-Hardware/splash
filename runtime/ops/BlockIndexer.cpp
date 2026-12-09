@@ -52,7 +52,8 @@ BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows) {
                                 .mask_words = rows.maskWords,
                                 .score_stride = rows.scoreStride,
                                 .index_offset = rows.index.offset,
-                                .rope_scale = 0.0F};
+                                .rope_scale = 0.0F,
+                                .select_shards = 1};
   std::ranges::copy(rows.anchors, std::begin(params.first_position));
   return params;
 }
@@ -79,6 +80,18 @@ void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer que
              std::move(queries), std::move(keys), std::move(layout)},
             BlockIndexerProjectParams{.sequences = rows.sequences, .rows = rows.rows},
             {rows.bound, BLOCK_INDEXER_HEADS + 1, rows.sequences}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+}
+
+void BlockIndexer::addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer key, metal::MetalBuffer keys,
+                                  metal::MetalBuffer layout, const LayoutRows &rows) {
+  requireLayoutRows(rows);
+  const uint64_t count = rows.rows;
+  requireBytes(key, count * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer key");
+  requireBytes(keys, count * kKeyBytes, "indexer keys");
+  requireBytes(layout, uint64_t{rows.sequences} * sizeof(SplashLaneRows), "indexer layout");
+  graph.add("block_indexer_project_keys", {std::move(key), std::move(keys), std::move(layout)},
+            BlockIndexerProjectParams{.sequences = rows.sequences, .rows = rows.rows},
+            {rows.bound, rows.sequences, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
 void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks,
@@ -160,27 +173,30 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
             params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
-void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
-                                 metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                                 const IndexerTreeRows &rows) {
-  const BlockIndexerTreeParams params = treeParams(rows);
-  if (!rows.topBlocks || !rows.maskWords) throw std::invalid_argument("invalid indexer selection");
-  // A row's scores hold each complete block before it, and its bitmap those,
-  // its tail block and the blocks of its lane's slots up to its own: the
-  // kernels write no further.
+namespace {
+// The largest lane's complete blocks before its anchor, and the most blocks
+// a row of the step's scores and bitmaps hold (each complete block before
+// it, its tail block and the blocks of its lane's slots up to its own).
+std::pair<uint32_t, uint32_t> treeHistory(const IndexerTreeRows &rows) {
   uint32_t blocks = 0, history = 0;
   for (const uint32_t anchor : rows.anchors) {
-    blocks = std::max(blocks, static_cast<uint32_t>(completeBlocks(anchor, rows.laneCap)));
+    blocks = std::max(blocks, static_cast<uint32_t>(BlockIndexer::completeBlocks(anchor, rows.laneCap)));
     history = std::max(history, anchor / BLOCK_INDEXER_BLOCK);
   }
-  if (rows.scoreStride < blocks || uint64_t{rows.maskWords} * 32 <= blocks)
-    throw std::invalid_argument("indexer scores or bitmaps narrower than the rows' history");
+  return {history, blocks};
+}
+} // namespace
+
+void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
+                                 metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
+                                 const IndexerTreeRows &rows, metal::MetalBuffer selectScratch) {
+  const BlockIndexerTreeParams params = treeParams(rows);
+  const auto [history, blocks] = treeHistory(rows);
+  if (rows.scoreStride < blocks) throw std::invalid_argument("indexer scores narrower than the rows' history");
   requireBytes(queries, uint64_t{rows.rows} * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t),
                "indexer queries");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
   requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
-  requireBytes(mask, uint64_t{rows.rows} * rows.maskWords * sizeof(uint32_t), "indexer bitmap");
-  requireBytes(rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "indexer row masks");
   const auto tables = laneBindings(rows.index.tables);
   // The history's tiles, then each row of tiles' last, the step's own blocks.
   graph.add("block_indexer_score_tree",
@@ -190,8 +206,42 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
             {(history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS + 1,
              (rows.laneCap + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, params.lanes},
             {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
-  graph.add("block_indexer_select_tree", {scores, rows.tree, rows.laneRows, std::move(mask), std::move(rowMasks)},
-            params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
+  addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
+}
+
+void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
+                               metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
+                               metal::MetalBuffer selectScratch) {
+  BlockIndexerTreeParams params = treeParams(rows);
+  if (!rows.topBlocks || !rows.maskWords) throw std::invalid_argument("invalid indexer selection");
+  const auto [history, blocks] = treeHistory(rows);
+  if (rows.scoreStride < blocks || uint64_t{rows.maskWords} * 32 <= blocks)
+    throw std::invalid_argument("indexer scores or bitmaps narrower than the rows' history");
+  requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
+  requireBytes(mask, uint64_t{rows.rows} * rows.maskWords * sizeof(uint32_t), "indexer bitmap");
+  requireBytes(rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "indexer row masks");
+  // Shard the radix top-k past kShardedSelectBlocks blocks (128K tokens),
+  // where the extra dispatches break even.
+  if (selectScratch && history > kShardedSelectBlocks) {
+    requireBytes(selectScratch, uint64_t{rows.rows} * selectScratchRowBytes(), "indexer select scratch");
+    const uint32_t byRows = std::max<uint32_t>(2u, 64u / std::max<uint32_t>(1u, rows.laneCap * params.lanes));
+    const uint32_t byBlocks = std::max<uint32_t>(1u, history / 1024u);
+    params.select_shards = std::min<uint32_t>(BLOCK_INDEXER_SELECT_MAX_SHARDS, std::min(byRows, byBlocks));
+  }
+  if (params.select_shards > 1) {
+    graph.add("block_indexer_select_hist_tree", {scores, rows.tree, rows.laneRows, selectScratch}, params,
+              {params.select_shards, rows.laneCap, params.lanes}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+    graph.add("block_indexer_select_thresh_tree", {rows.tree, rows.laneRows, selectScratch}, params,
+              {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+    graph.add("block_indexer_select_gather_tree", {scores, rows.tree, rows.laneRows, mask, selectScratch}, params,
+              {params.select_shards, rows.laneCap, params.lanes}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+  }
+  const uint32_t selectThreads =
+      params.select_shards > 1 ? BLOCK_INDEXER_SELECT_SHARD_THREADS : BLOCK_INDEXER_SELECT_THREADS;
+  metal::MetalBuffer scratchBinding = params.select_shards > 1 ? std::move(selectScratch) : scores;
+  graph.add("block_indexer_select_tree",
+            {scores, rows.tree, rows.laneRows, std::move(mask), std::move(rowMasks), std::move(scratchBinding)},
+            params, {rows.laneCap, params.lanes, 1}, {selectThreads, 1, 1});
 }
 
 void BlockIndexer::addPending(metal::CommandGraph &graph, metal::MetalBuffer keys, metal::MetalBuffer pendingIn,
@@ -204,10 +254,16 @@ void BlockIndexer::addPending(metal::CommandGraph &graph, metal::MetalBuffer key
             {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
-void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &commit) {
+namespace {
+
+// The commit of each lane's accepted path (block_indexer_commit), or with
+// foldRows a fold of its first foldRows rows, which writes no index:
+// addCommit's and addFold's dispatch.
+void addPathCommit(metal::CommandGraph &graph, const IndexerCommit &commit, uint32_t foldRows) {
   const auto lanes = static_cast<uint32_t>(commit.anchors.size());
   if (!commit.layers || !commit.layerRows || !lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH ||
-      commit.pendingIn.size() != lanes || commit.pendingOut.size() != lanes || commit.indexTables.size() != lanes)
+      commit.pendingIn.size() != lanes || commit.pendingOut.size() != lanes ||
+      commit.indexTables.size() != (foldRows ? 0 : lanes))
     throw std::invalid_argument("invalid indexer commit");
   const uint64_t keyBytes = uint64_t{commit.layers} * commit.layerRows * kKeyBytes;
   requireBytes(commit.keys, keyBytes, "indexer keys");
@@ -218,17 +274,36 @@ void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &co
     requireBytes(commit.pendingIn[lane], commit.layers * kPendingBytes, "indexer pending keys");
     requireBytes(commit.pendingOut[lane], commit.layers * kPendingBytes, "indexer pending keys");
   }
-  BlockIndexerCommitParams params{
-      .lanes = lanes, .layer_rows = commit.layerRows, .index_layer_bytes = commit.indexLayerBytes, .first_position = {}};
+  BlockIndexerCommitParams params{.lanes = lanes,
+                                  .layer_rows = commit.layerRows,
+                                  .index_layer_bytes = commit.indexLayerBytes,
+                                  .fold_rows = foldRows,
+                                  .first_position = {}};
   std::ranges::copy(commit.anchors, std::begin(params.first_position));
   const auto in = laneBindings(commit.pendingIn), out = laneBindings(commit.pendingOut);
-  const auto tables = laneBindings(commit.indexTables);
+  // A fold binds the keys in place of the index tables, of which it reads
+  // nothing.
+  const auto tables = laneBindings(foldRows ? std::span(&commit.keys, 1) : commit.indexTables);
+  static_assert(4 + 3 * SPLASH_MAXIMUM_BATCH_WIDTH <= metal::kInlineBufferBindings,
+                "block indexer commit bindings outgrow the inline binding capacity");
   graph.add("block_indexer_commit",
             {commit.keys, commit.blockKeys, commit.paths, commit.laneRows,
              in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
              out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
              tables[0], tables[1], tables[2], tables[3], tables[4], tables[5], tables[6], tables[7]},
             params, {commit.layers, lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+}
+
+} // namespace
+
+void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &commit) {
+  addPathCommit(graph, commit, 0);
+}
+
+void BlockIndexer::addFold(metal::CommandGraph &graph, const IndexerCommit &fold, uint32_t pathRows) {
+  // A path is a row mask of a lane's rows, at most 32 of the step's.
+  if (fold.anchors.size() != 1 || !pathRows || pathRows > 32) throw std::invalid_argument("invalid indexer fold");
+  addPathCommit(graph, fold, pathRows);
 }
 
 } // namespace splash::ops
