@@ -5,6 +5,7 @@
 #include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
+#include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 
@@ -160,6 +161,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT");
   writeStderrLine("       " + command + " device-check");
+  writeStderrLine("       " + command + " device-budget");
   writeStderrLine("       " + command + " families");
 }
 
@@ -429,6 +431,24 @@ int checkDevice(int argc) {
   return static_cast<int>(engine::NativeProcessExit::EngineFailure);
 }
 
+// Let a launcher plan its context against the same Metal ceiling serving uses.
+int printDeviceBudget(int argc) {
+  if (argc != 2)
+    throw engine::UsageError("device-budget takes no arguments");
+  const auto device = metal::probeDeviceCapabilities();
+  if (const auto message = device.validationMessage())
+    throw engine::UsageError(*message);
+  json::Writer w;
+  w.object([&] {
+    w.field("physical_memory_bytes", device.physicalMemoryBytes)
+        .field("recommended_working_set_bytes", device.recommendedMaxWorkingSetBytes)
+        .field("hard_budget_bytes", engine::EngineMemoryPolicy::hardBudgetBytes(
+            device.recommendedMaxWorkingSetBytes, 0, device.physicalMemoryBytes));
+  });
+  std::printf("%s\n", w.str().c_str());
+  return 0;
+}
+
 // The engine's rules for an upstream model's configuration, which the
 // installer applies before any weight download: the family it describes, as
 // JSON, or the refusal (model::inspectSourceConfiguration).
@@ -506,6 +526,8 @@ int main(int argc, char **argv) {
       const std::string_view command = argc > 1 ? argv[1] : "";
       if (command == "device-check")
         return splash::checkDevice(argc);
+      if (command == "device-budget")
+        return splash::printDeviceBudget(argc);
       if (command == "model-check")
         return splash::checkModel(argc, argv);
       if (command == "vision-check")
