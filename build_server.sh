@@ -80,6 +80,12 @@ HIDDEN_DEPS=(
   --copy-metadata llguidance
 )
 
+# The host-step Metal library is optional when that kernel cannot compile.
+# Keep it beside splash.metallib when it was built, as the normal release does.
+if test -f "$SCRIPT_DIR/build/host-step.metallib"; then
+  HIDDEN_DEPS+=(--add-data "$SCRIPT_DIR/build/host-step.metallib:engine")
+fi
+
 # --noupx: UPX breaks macOS binaries; PyInstaller uses it if present (upx#601).
 # --paths: the entry point imports `server` and `install` from the checkout root.
 # pushd: PyInstaller writes dist/, build/ and the spec into the cwd.
