@@ -65,6 +65,10 @@ HIDDEN_DEPS=(
   --add-data "$SCRIPT_DIR/server/chat.html:server"
   --add-data "$SCRIPT_DIR/server/chat-assets:server/chat-assets"
   --add-data "$SCRIPT_DIR/server/favicon.svg:server"
+  # GGUF preparation hashes the adapter's source file to invalidate derived
+  # metadata when it changes. PyInstaller imports the module but does not keep
+  # its .py file on disk without this explicit data entry.
+  --add-data "$SCRIPT_DIR/install/gguf.py:install"
   # The entry point imports the launcher, the installer and the server by
   # package name, and they import their siblings relatively; collect them
   # all.
@@ -91,6 +95,7 @@ popd
 
 BUNDLE="$BUILD_DIR/dist/$NAME"
 "$BUNDLE/$NAME" --help >/dev/null
+test -f "$BUNDLE/_internal/install/gguf.py"
 # The engine starts from its bundled location and finds its shader library.
 if test "$SKIP_DEVICE_CHECK" = 1; then
   echo "Skipping device-check (--skip-device-check)"
